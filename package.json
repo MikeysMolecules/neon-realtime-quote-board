@@ -1,0 +1,23 @@
+{
+  "name": "neon-realtime-quote-board",
+  "version": "1.0.0",
+  "private": false,
+  "type": "module",
+  "description": "Client quote and approval board backed by Neon Postgres 19 Realtime and Cloudflare Workers.",
+  "license": "MIT",
+  "scripts": {
+    "build:client": "node scripts/build-client.mjs",
+    "test": "node --test test/*.test.js",
+    "deploy": "npm run build:client && npx wrangler deploy"
+  },
+  "dependencies": {
+    "@neon/realtime": "latest"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.0",
+    "wrangler": "^3.99.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

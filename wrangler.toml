@@ -1,0 +1,9 @@
+name = "neon-realtime-quote-board"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+
+[[routes]]
+pattern = "quotes.intergalacticunlimited.com"
+custom_domain = true
