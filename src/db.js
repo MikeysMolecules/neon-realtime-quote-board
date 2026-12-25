@@ -1,9 +1,41 @@
 import {
   AppError,
+  MAX_BOARDS_GLOBAL,
+  MAX_QUOTES_GLOBAL,
   MAX_QUOTES_PER_BOARD,
+  MAX_WRITES_GLOBAL_PER_DAY,
+  MAX_WRITES_PER_IP_PER_DAY,
   SAMPLE_QUOTES,
   generatePublicToken,
 } from "./validation.js";
+
+export function resolveNeonSqlEndpoint(databaseUrl) {
+  if (!databaseUrl) {
+    throw new Error("DATABASE_URL secret is not configured.");
+  }
+  let parsed;
+  try {
+    parsed = new URL(databaseUrl);
+  } catch {
+    throw new Error("DATABASE_URL is not a valid URL.");
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== "postgres:" && protocol !== "postgresql:" && protocol !== "https:") {
+    throw new Error("DATABASE_URL must use postgres, postgresql, or https.");
+  }
+  if (parsed.port && parsed.port !== "443") {
+    throw new Error("DATABASE_URL must use port 443.");
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!host.endsWith(".neon.tech") || host === ".neon.tech") {
+    throw new Error("DATABASE_URL hostname must be a Neon host ending in .neon.tech.");
+  }
+  return `https://${host}/sql`;
+}
+
+function limitError(code, message) {
+  return new AppError(429, code, message);
+}
 
 function mapQuote(row) {
   if (!row) return null;
@@ -39,29 +71,68 @@ function mapAudit(row) {
 }
 
 export function createNeonHttpStore(databaseUrl) {
-  if (!databaseUrl) {
-    throw new Error("DATABASE_URL secret is not configured.");
-  }
-  const parsed = new URL(databaseUrl);
-  const endpoint = `https://${parsed.hostname}/sql`;
+  const endpoint = resolveNeonSqlEndpoint(databaseUrl);
 
   async function query(sql, params = []) {
     const res = await fetch(endpoint, {
       method: "POST",
+      redirect: "manual",
       headers: {
         "Neon-Connection-String": databaseUrl,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ query: sql, params }),
     });
-    const data = await res.json();
+    if (res.status >= 300 && res.status < 400) {
+      throw new AppError(502, "DB_ERROR", "Database operation failed.");
+    }
+    let data;
+    try {
+      data = await res.json();
+    } catch {
+      throw new AppError(500, "DB_ERROR", "Database operation failed.");
+    }
     if (!res.ok || data.code) {
       throw new AppError(500, "DB_ERROR", "Database operation failed.");
     }
     return data.rows || [];
   }
 
+  async function bumpCounter(scope, bucket, limit) {
+    let rows;
+    try {
+      rows = await query(
+        `INSERT INTO quote_rate_limits (scope, bucket, window_day, hits)
+         VALUES ($1, $2, CURRENT_DATE, 1)
+         ON CONFLICT (scope, bucket, window_day)
+         DO UPDATE SET hits = quote_rate_limits.hits + 1
+         WHERE quote_rate_limits.hits < $3
+         RETURNING hits`,
+        [scope, bucket, limit]
+      );
+    } catch (err) {
+      if (err instanceof AppError && err.code === "DB_ERROR") {
+        throw new AppError(503, "RATE_LIMIT_UNAVAILABLE", "Write limits are unavailable.");
+      }
+      throw err;
+    }
+    return Boolean(rows[0]);
+  }
+
   return {
+    async consumeWriteBudget(ipKey) {
+      const bucket = typeof ipKey === "string" && ipKey ? ipKey.slice(0, 128) : "unknown";
+      const ipOk = await bumpCounter("ip_day", bucket, MAX_WRITES_PER_IP_PER_DAY);
+      if (!ipOk) {
+        throw limitError("RATE_LIMITED", "Too many writes from this client today.");
+      }
+      const globalOk = await bumpCounter("global_day", "global", MAX_WRITES_GLOBAL_PER_DAY);
+      if (!globalOk) {
+        throw limitError("RATE_LIMITED", "The daily write limit has been reached.");
+      }
+      return { ok: true };
+    },
+
     async health() {
       const rows = await query("SELECT current_setting('server_version') AS pg_version");
       return {
@@ -118,7 +189,10 @@ export function createNeonHttpStore(databaseUrl) {
             `INSERT INTO quotes (
                public_token, board_key, title, client_label,
                scope_summary, amount_label, is_sample, status
-             ) VALUES ($1, $2, $3, $4, $5, $6, TRUE, 'pending')
+             )
+             SELECT $1, $2, $3, $4, $5, $6, TRUE, 'pending'
+              WHERE (SELECT count(*) FROM quotes WHERE board_key = $2) < $7
+                AND (SELECT count(*) FROM quotes) < $8
              RETURNING id`,
             [
               token,
@@ -127,8 +201,13 @@ export function createNeonHttpStore(databaseUrl) {
               sample.clientLabel,
               sample.scopeSummary,
               sample.amountLabel,
+              MAX_QUOTES_PER_BOARD,
+              MAX_QUOTES_GLOBAL,
             ]
           );
+          if (!inserted[0]?.id) {
+            throw limitError("GLOBAL_LIMIT_REACHED", "The quote store reached its global limit.");
+          }
           if (inserted[0]?.id) {
             await query(
               `INSERT INTO quote_audit_events (quote_id, board_key, event_type, actor_label, note)
@@ -145,24 +224,19 @@ export function createNeonHttpStore(databaseUrl) {
     },
 
     async createQuote(boardKey, input) {
-      const countRows = await query(
-        "SELECT count(*)::int AS total FROM quotes WHERE board_key = $1",
-        [boardKey]
-      );
-      if (Number(countRows[0]?.total || 0) >= MAX_QUOTES_PER_BOARD) {
-        throw new AppError(
-          429,
-          "BOARD_LIMIT_REACHED",
-          `This board reached its limit of ${MAX_QUOTES_PER_BOARD} quotes.`
-        );
-      }
-
       const token = generatePublicToken();
       const rows = await query(
         `INSERT INTO quotes (
            public_token, board_key, title, client_label,
            scope_summary, amount_label, is_sample, status
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending')
+         )
+         SELECT $1, $2, $3, $4, $5, $6, $7, 'pending'
+          WHERE (SELECT count(*) FROM quotes WHERE board_key = $2) < $8
+            AND (SELECT count(*) FROM quotes) < $9
+            AND (
+              EXISTS (SELECT 1 FROM quotes WHERE board_key = $2)
+              OR (SELECT count(DISTINCT board_key) FROM quotes) < $10
+            )
          RETURNING id, public_token, board_key, title, client_label, scope_summary,
                    amount_label, is_sample, status, version, decision_note,
                    decided_by, decided_at, created_at, updated_at`,
@@ -173,9 +247,39 @@ export function createNeonHttpStore(databaseUrl) {
           input.clientLabel,
           input.scopeSummary,
           input.amountLabel,
-          input.isSample,
+          input.isSample === true,
+          MAX_QUOTES_PER_BOARD,
+          MAX_QUOTES_GLOBAL,
+          MAX_BOARDS_GLOBAL,
         ]
       );
+      if (!rows[0]) {
+        const stats = await query(
+          `SELECT
+             (SELECT count(*)::int FROM quotes WHERE board_key = $1) AS board_total,
+             (SELECT count(*)::int FROM quotes) AS global_total,
+             (SELECT count(DISTINCT board_key)::int FROM quotes) AS board_count,
+             EXISTS (SELECT 1 FROM quotes WHERE board_key = $1) AS board_exists`,
+          [boardKey]
+        );
+        const boardTotal = Number(stats[0]?.board_total || 0);
+        const globalTotal = Number(stats[0]?.global_total || 0);
+        const boardCount = Number(stats[0]?.board_count || 0);
+        const boardExists = stats[0]?.board_exists === true || stats[0]?.board_exists === "t";
+        if (boardTotal >= MAX_QUOTES_PER_BOARD) {
+          throw limitError(
+            "BOARD_LIMIT_REACHED",
+            "This board reached its limit of " + MAX_QUOTES_PER_BOARD + " quotes."
+          );
+        }
+        if (globalTotal >= MAX_QUOTES_GLOBAL) {
+          throw limitError("GLOBAL_LIMIT_REACHED", "The quote store reached its global limit.");
+        }
+        if (!boardExists && boardCount >= MAX_BOARDS_GLOBAL) {
+          throw limitError("BOARD_CAP_REACHED", "The quote store reached its global board limit.");
+        }
+        throw limitError("GLOBAL_LIMIT_REACHED", "The quote store reached its global limit.");
+      }
       const quote = mapQuote(rows[0]);
       const auditRows = await query(
         `INSERT INTO quote_audit_events (quote_id, board_key, event_type, actor_label, note)

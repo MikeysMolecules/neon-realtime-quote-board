@@ -120,19 +120,27 @@ function buildQuoteCard(q) {
 
   const foot = document.createElement("div");
   foot.className = "quote-foot";
-  const link = document.createElement("a");
-  link.className = "btn btn-sm";
-  link.href = "/q/" + encodeURIComponent(String(q.public_token || ""));
-  link.textContent = "Open Client Approval Link";
+  const token = typeof q.public_token === "string" ? q.public_token : "";
+  if (token) {
+    const link = document.createElement("a");
+    link.className = "btn btn-sm";
+    link.href = "/q/" + encodeURIComponent(token);
+    link.textContent = "Open Client Approval Link";
 
-  const copyBtn = document.createElement("button");
-  copyBtn.type = "button";
-  copyBtn.className = "btn btn-sm copy-link-btn";
-  copyBtn.dataset.path = "/q/" + encodeURIComponent(String(q.public_token || ""));
-  copyBtn.textContent = "Copy Client Link";
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "btn btn-sm copy-link-btn";
+    copyBtn.dataset.path = "/q/" + encodeURIComponent(token);
+    copyBtn.textContent = "Copy Client Link";
 
-  foot.appendChild(link);
-  foot.appendChild(copyBtn);
+    foot.appendChild(link);
+    foot.appendChild(copyBtn);
+  } else {
+    const hidden = document.createElement("span");
+    hidden.className = "muted";
+    hidden.textContent = "Approval link hidden on the public sandbox. Only the quote creator receives it.";
+    foot.appendChild(hidden);
+  }
   article.appendChild(foot);
   return article;
 }

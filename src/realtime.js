@@ -18,6 +18,30 @@ const OPS_AUDIT_SQL = `
    LIMIT 100
 `;
 
+const SANDBOX_OPS_QUOTES_SQL = `
+  SELECT id, board_key, title, client_label, scope_summary,
+         amount_label, is_sample, status, version, decision_note,
+         decided_by, decided_at, created_at, updated_at
+    FROM quotes
+   WHERE board_key = $1
+     AND is_sample = TRUE
+   ORDER BY created_at DESC
+   LIMIT 50
+`;
+
+const SANDBOX_OPS_AUDIT_SQL = `
+  SELECT e.id, e.quote_id, e.board_key, e.event_type, e.actor_label, e.note, e.created_at
+    FROM quote_audit_events e
+   WHERE e.board_key = $1
+     AND EXISTS (
+       SELECT 1 FROM quotes q
+        WHERE q.id = e.quote_id
+          AND q.is_sample = TRUE
+     )
+   ORDER BY e.created_at DESC
+   LIMIT 100
+`;
+
 const SINGLE_QUOTE_SQL = `
   SELECT id, public_token, board_key, title, client_label, scope_summary,
          amount_label, is_sample, status, version, decision_note,
@@ -49,6 +73,14 @@ export function createNeonRealtimeSealer({ realtimeUrl, realtimeSecret, dbName =
       const [quotesQuery, auditQuery] = await Promise.all([
         realtime.query(rawSql(OPS_QUOTES_SQL, [boardKey])).seal(),
         realtime.query(rawSql(OPS_AUDIT_SQL, [boardKey])).seal(),
+      ]);
+      return { realtimeUrl, quotesQuery, auditQuery };
+    },
+
+    async sealOpsSandbox(boardKey) {
+      const [quotesQuery, auditQuery] = await Promise.all([
+        realtime.query(rawSql(SANDBOX_OPS_QUOTES_SQL, [boardKey])).seal(),
+        realtime.query(rawSql(SANDBOX_OPS_AUDIT_SQL, [boardKey])).seal(),
       ]);
       return { realtimeUrl, quotesQuery, auditQuery };
     },

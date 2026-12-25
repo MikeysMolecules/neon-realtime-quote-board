@@ -35,3 +35,12 @@ CREATE INDEX IF NOT EXISTS idx_audit_board_created
 
 CREATE INDEX IF NOT EXISTS idx_audit_quote_created
   ON quote_audit_events (quote_id, created_at DESC);
+
+-- Additive write-budget counters (NQB-03). Does not alter existing tables.
+CREATE TABLE IF NOT EXISTS quote_rate_limits (
+  scope TEXT NOT NULL CHECK (scope IN ('ip_day', 'global_day')),
+  bucket TEXT NOT NULL CHECK (char_length(bucket) BETWEEN 1 AND 128),
+  window_day DATE NOT NULL,
+  hits INTEGER NOT NULL DEFAULT 0 CHECK (hits >= 0),
+  PRIMARY KEY (scope, bucket, window_day)
+);

@@ -291,7 +291,12 @@ function statusLabel(status) {
 }
 
 function renderQuoteCardServer(q) {
-  const safeToken = escapeHtml(q.public_token);
+  const hasToken = typeof q.public_token === "string" && q.public_token.length > 0;
+  const safeToken = hasToken ? escapeHtml(q.public_token) : "";
+  const footHtml = hasToken
+    ? `<a class="btn btn-sm" href="/q/${safeToken}">Open Client Approval Link</a>
+      <button type="button" class="btn btn-sm copy-link-btn" data-path="/q/${safeToken}">Copy Client Link</button>`
+    : `<span class="muted">Approval link hidden on the public sandbox. Only the quote creator receives it.</span>`;
   const sampleBadge = q.is_sample
     ? '<span class="badge badge-sample">Sample Quote (Example Data)</span>'
     : "";
@@ -315,8 +320,7 @@ function renderQuoteCardServer(q) {
     <p class="quote-scope">${escapeHtml(q.scope_summary)}</p>
     ${decisionHtml}
     <div class="quote-foot">
-      <a class="btn btn-sm" href="/q/${safeToken}">Open Client Approval Link</a>
-      <button type="button" class="btn btn-sm copy-link-btn" data-path="/q/${safeToken}">Copy Client Link</button>
+      ${footHtml}
     </div>
   </article>`;
 }

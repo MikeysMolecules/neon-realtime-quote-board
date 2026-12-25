@@ -15,6 +15,7 @@ export default {
       store,
       realtimeSealer,
       clientBundle: CLIENT_BUNDLE,
+      operatorToken: env.OPERATOR_TOKEN || "",
     });
     return handle(request);
   },

@@ -1,6 +1,12 @@
 export const MAX_BODY_BYTES = 8192;
 export const MAX_QUOTES_PER_BOARD = 40;
 export const DEFAULT_BOARD_KEY = "public-sandbox";
+// Global storage caps (NQB-03). These bound total rows even when callers rotate board keys.
+export const MAX_QUOTES_GLOBAL = 400;
+export const MAX_BOARDS_GLOBAL = 20;
+// Daily write budgets (NQB-03), counted per UTC day in the database.
+export const MAX_WRITES_PER_IP_PER_DAY = 40;
+export const MAX_WRITES_GLOBAL_PER_DAY = 200;
 
 const BOARD_KEY_RE = /^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$/;
 const TOKEN_RE = /^[a-f0-9]{32,64}$/;

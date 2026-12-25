@@ -9,6 +9,7 @@ import {
 import { renderOpsPage, renderClientPage, renderNotFoundPage } from "./html.js";
 
 const SECURITY_HEADERS = {
+  "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
   "Referrer-Policy": "no-referrer",
@@ -16,6 +17,84 @@ const SECURITY_HEADERS = {
   "Content-Security-Policy":
     "default-src 'self'; connect-src 'self' https://*.neon.tech wss://*.neon.tech; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'",
 };
+
+
+const PUBLIC_SANDBOX = "public-sandbox";
+
+async function sha256Bytes(value) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return new Uint8Array(digest);
+}
+
+async function timingSafeEqualText(a, b) {
+  const [left, right] = await Promise.all([sha256Bytes(a), sha256Bytes(b)]);
+  let diff = 0;
+  for (let i = 0; i < left.length; i++) diff |= left[i] ^ right[i];
+  return diff === 0;
+}
+
+function configuredOperatorToken(operatorToken) {
+  if (typeof operatorToken !== "string") return "";
+  return operatorToken.trim();
+}
+
+function presentedOperatorToken(request) {
+  const authorization = request.headers.get("authorization") || "";
+  const bearer = authorization.match(/^Bearer\s+(\S+)\s*$/i);
+  if (bearer) return bearer[1];
+  const alt = request.headers.get("x-operator-token");
+  if (typeof alt === "string" && alt.trim()) return alt.trim();
+  return "";
+}
+
+async function operatorState(request, operatorToken) {
+  const configured = configuredOperatorToken(operatorToken);
+  const presented = presentedOperatorToken(request);
+  if (!configured) {
+    return { authenticated: false, configured: false, presented: Boolean(presented) };
+  }
+  if (!presented) {
+    return { authenticated: false, configured: true, presented: false };
+  }
+  const matched = await timingSafeEqualText(presented, configured);
+  return { authenticated: matched, configured: true, presented: true };
+}
+
+function denyOperator(state) {
+  if (!state.configured) {
+    throw new AppError(503, "OPERATOR_AUTH_UNCONFIGURED", "Operator authentication is not configured.");
+  }
+  throw new AppError(401, "OPERATOR_AUTH_REQUIRED", "Operator authentication is required.");
+}
+
+function publicSandboxView(board) {
+  const quotes = (board.quotes || [])
+    .filter((q) => q.is_sample === true)
+    .map((q) => {
+      // NQB-01: the approval token is a bearer secret; never list it to anonymous viewers.
+      const { public_token, ...safe } = q;
+      return safe;
+    });
+  const ids = new Set(quotes.map((q) => q.id));
+  const auditEvents = (board.auditEvents || []).filter((e) => ids.has(e.quote_id));
+  return { quotes, auditEvents };
+}
+
+async function clientIpKey(request) {
+  const raw =
+    request.headers.get("cf-connecting-ip") ||
+    (request.headers.get("x-forwarded-for") || "").split(",")[0].trim() ||
+    "unknown";
+  const digest = await sha256Bytes(raw.slice(0, 128));
+  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function enforceWriteBudget(store, request) {
+  if (!store || typeof store.consumeWriteBudget !== "function") {
+    throw new AppError(503, "RATE_LIMIT_UNAVAILABLE", "Write limits are unavailable.");
+  }
+  await store.consumeWriteBudget(await clientIpKey(request));
+}
 
 function withHeaders(status, contentType, body, extra = {}) {
   return new Response(body, {
@@ -57,7 +136,7 @@ async function readJsonBody(request) {
   }
 }
 
-export function createApp({ store, realtimeSealer = null, clientBundle = "" }) {
+export function createApp({ store, realtimeSealer = null, clientBundle = "", operatorToken = "" }) {
   return async function handleRequest(request) {
     try {
       const url = new URL(request.url);
@@ -81,8 +160,19 @@ export function createApp({ store, realtimeSealer = null, clientBundle = "" }) {
 
       if (method === "GET" && pathname === "/") {
         const boardKey = validateBoardKey(url.searchParams.get("board"));
+        const state = await operatorState(request, operatorToken);
         const board = await store.listBoard(boardKey);
-        return withHeaders(200, "text/html; charset=utf-8", renderOpsPage({ boardKey, ...board }));
+        if (state.authenticated) {
+          return withHeaders(200, "text/html; charset=utf-8", renderOpsPage({ boardKey, ...board }));
+        }
+        if (boardKey !== PUBLIC_SANDBOX) {
+          denyOperator(state);
+        }
+        if (state.presented && !state.authenticated) {
+          denyOperator(state);
+        }
+        const visible = publicSandboxView(board);
+        return withHeaders(200, "text/html; charset=utf-8", renderOpsPage({ boardKey, ...visible }));
       }
 
       const clientPageMatch = pathname.match(/^\/q\/([^/]+)$/);
@@ -103,31 +193,75 @@ export function createApp({ store, realtimeSealer = null, clientBundle = "" }) {
 
       if (method === "GET" && pathname === "/api/quotes") {
         const boardKey = validateBoardKey(url.searchParams.get("board"));
+        const state = await operatorState(request, operatorToken);
         const board = await store.listBoard(boardKey);
-        return jsonResponse(200, { boardKey, ...board });
+        if (state.authenticated) {
+          return jsonResponse(200, { boardKey, ...board });
+        }
+        if (boardKey !== PUBLIC_SANDBOX) {
+          denyOperator(state);
+        }
+        if (state.presented && !state.authenticated) {
+          denyOperator(state);
+        }
+        return jsonResponse(200, { boardKey, ...publicSandboxView(board) });
       }
 
       if (method === "POST" && pathname === "/api/sandbox/seed") {
         const boardKey = validateBoardKey(url.searchParams.get("board"));
-        const result = await store.seedSandbox(boardKey);
-        return jsonResponse(200, { boardKey, ...result });
+        if (boardKey !== PUBLIC_SANDBOX) {
+          throw new AppError(403, "SANDBOX_ONLY", "Sandbox seeding is limited to public-sandbox.");
+        }
+        const state = await operatorState(request, operatorToken);
+        if (state.presented && !state.authenticated) {
+          denyOperator(state);
+        }
+        await enforceWriteBudget(store, request);
+        const result = await store.seedSandbox(PUBLIC_SANDBOX);
+        const visible = state.authenticated ? result : { ...result, ...publicSandboxView(result) };
+        return jsonResponse(200, { boardKey: PUBLIC_SANDBOX, seededCount: result.seededCount, quotes: visible.quotes, auditEvents: visible.auditEvents });
       }
 
       if (method === "POST" && pathname === "/api/quotes") {
         const boardKey = validateBoardKey(url.searchParams.get("board"));
+        const state = await operatorState(request, operatorToken);
+        if (boardKey !== PUBLIC_SANDBOX && !state.authenticated) {
+          denyOperator(state);
+        }
+        if (boardKey === PUBLIC_SANDBOX && state.presented && !state.authenticated) {
+          denyOperator(state);
+        }
         const body = await readJsonBody(request);
         const input = validateCreateQuote(body, boardKey);
+        if (!state.authenticated) {
+          input.isSample = true;
+        }
+        await enforceWriteBudget(store, request);
         const created = await store.createQuote(boardKey, input);
         return jsonResponse(201, created);
       }
 
       if (method === "GET" && pathname === "/api/realtime/ops") {
         const boardKey = validateBoardKey(url.searchParams.get("board"));
+        const state = await operatorState(request, operatorToken);
+        if (!state.authenticated && boardKey !== PUBLIC_SANDBOX) {
+          denyOperator(state);
+        }
+        if (!state.authenticated && state.presented) {
+          denyOperator(state);
+        }
         if (!realtimeSealer) {
           return jsonResponse(503, { error: "REALTIME_UNAVAILABLE", message: "Realtime not configured." });
         }
-        const sealed = await realtimeSealer.sealOps(boardKey);
-        return jsonResponse(200, { boardKey, ...sealed });
+        if (state.authenticated) {
+          const sealed = await realtimeSealer.sealOps(boardKey);
+          return jsonResponse(200, { boardKey, ...sealed });
+        }
+        if (typeof realtimeSealer.sealOpsSandbox !== "function") {
+          return jsonResponse(503, { error: "REALTIME_UNAVAILABLE", message: "Realtime not configured." });
+        }
+        const sealed = await realtimeSealer.sealOpsSandbox(PUBLIC_SANDBOX);
+        return jsonResponse(200, { boardKey: PUBLIC_SANDBOX, ...sealed });
       }
 
       const rtQuoteMatch = pathname.match(/^\/api\/realtime\/quote\/([^/]+)$/);
@@ -159,6 +293,7 @@ export function createApp({ store, realtimeSealer = null, clientBundle = "" }) {
         const token = validatePublicToken(decodeURIComponent(decisionMatch[1]));
         const body = await readJsonBody(request);
         const input = validateDecision(body);
+        await enforceWriteBudget(store, request);
         const result = await store.applyDecision(token, input);
         if (result.kind === "not_found") {
           throw new AppError(404, "QUOTE_NOT_FOUND", "Quote not found.");

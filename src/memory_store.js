@@ -1,15 +1,47 @@
 import {
   AppError,
+  MAX_BOARDS_GLOBAL,
+  MAX_QUOTES_GLOBAL,
   MAX_QUOTES_PER_BOARD,
+  MAX_WRITES_GLOBAL_PER_DAY,
+  MAX_WRITES_PER_IP_PER_DAY,
   SAMPLE_QUOTES,
   generatePublicToken,
 } from "./validation.js";
 
+function utcDay() {
+  return new Date().toISOString().slice(0, 10);
+}
+
 export function createMemoryStore() {
   const quotes = [];
   const auditEvents = [];
+  const counters = new Map();
+
+  function bump(scope, bucket, limit) {
+    const key = scope + "|" + bucket + "|" + utcDay();
+    const current = counters.get(key) || 0;
+    if (current >= limit) return false;
+    counters.set(key, current + 1);
+    return true;
+  }
+
+  function distinctBoards() {
+    return new Set(quotes.map((q) => q.board_key)).size;
+  }
 
   return {
+    async consumeWriteBudget(ipKey) {
+      const bucket = typeof ipKey === "string" && ipKey ? ipKey.slice(0, 128) : "unknown";
+      if (!bump("ip_day", bucket, MAX_WRITES_PER_IP_PER_DAY)) {
+        throw new AppError(429, "RATE_LIMITED", "Too many writes from this client today.");
+      }
+      if (!bump("global_day", "global", MAX_WRITES_GLOBAL_PER_DAY)) {
+        throw new AppError(429, "RATE_LIMITED", "The daily write limit has been reached.");
+      }
+      return { ok: true };
+    },
+
     async health() {
       return { ok: true, pgVersion: "19.0-memory-test" };
     },
@@ -55,6 +87,12 @@ export function createMemoryStore() {
             created_at: now,
             updated_at: now,
           };
+          if (
+            quotes.filter((q) => q.board_key === boardKey).length >= MAX_QUOTES_PER_BOARD ||
+            quotes.length >= MAX_QUOTES_GLOBAL
+          ) {
+            throw new AppError(429, "GLOBAL_LIMIT_REACHED", "The quote store reached its global limit.");
+          }
           quotes.push(quote);
           auditEvents.push({
             id: crypto.randomUUID(),
@@ -81,6 +119,12 @@ export function createMemoryStore() {
           `This board reached its limit of ${MAX_QUOTES_PER_BOARD} quotes.`
         );
       }
+      if (quotes.length >= MAX_QUOTES_GLOBAL) {
+        throw new AppError(429, "GLOBAL_LIMIT_REACHED", "The quote store reached its global limit.");
+      }
+      if (boardQuotes.length === 0 && distinctBoards() >= MAX_BOARDS_GLOBAL) {
+        throw new AppError(429, "BOARD_CAP_REACHED", "The quote store reached its global board limit.");
+      }
       const now = new Date().toISOString();
       const quote = {
         id: crypto.randomUUID(),
@@ -90,7 +134,7 @@ export function createMemoryStore() {
         client_label: input.clientLabel,
         scope_summary: input.scopeSummary,
         amount_label: input.amountLabel,
-        is_sample: Boolean(input.isSample),
+        is_sample: input.isSample === true,
         status: "pending",
         version: 1,
         decision_note: "",
